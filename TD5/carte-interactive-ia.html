@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carte interactive IA – ml5.js</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/ml5@1/dist/ml5.min.js"></script>
+<style>
+  :root {
+    --ink: #14213d;
+    --paper: #fdfcf8;
+    --accent: #e4572e;
+    --accent-2: #1b998b;
+    --muted: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); overflow: hidden; }
+  #map { position: fixed; inset: 0; background: #dfe7ea; }
+
+  .panel {
+    position: fixed; z-index: 1000; background: var(--paper);
+    border-radius: 14px; box-shadow: 0 8px 30px rgba(20, 33, 61, .18);
+  }
+  #info { top: 16px; left: 16px; width: 290px; padding: 16px 18px; }
+  #info h1 { font-size: 17px; margin: 0 0 4px; letter-spacing: -.01em; }
+  #info p.sub { margin: 0 0 12px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+  #info ul { list-style: none; padding: 0; margin: 0 0 14px; font-size: 13px; line-height: 1.45; }
+  #info li { display: flex; gap: 10px; padding: 6px 0; border-top: 1px solid #ece9df; }
+  #info li span.ico { font-size: 18px; width: 24px; text-align: center; flex: none; }
+  #info li b { display: block; }
+  button#start {
+    width: 100%; padding: 11px 14px; border: 0; border-radius: 10px; cursor: pointer;
+    background: var(--ink); color: #fff; font-size: 14px; font-weight: 600;
+  }
+  button#start:hover { background: #22335c; }
+  button#start:disabled { opacity: .6; cursor: default; }
+  #status { margin-top: 10px; font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; min-height: 18px; }
+  #status i { width: 8px; height: 8px; border-radius: 50%; background: #c4c4c4; flex: none; }
+  #status.ok i { background: var(--accent-2); }
+  #status.busy i { background: #f0a202; animation: pulse 1s infinite; }
+  #status.err i { background: var(--accent); }
+  @keyframes pulse { 50% { opacity: .3; } }
+
+  #cam { bottom: 28px; right: 16px; width: 240px; padding: 6px; display: none; }
+  #cam canvas { display: block; width: 100%; border-radius: 9px; background: #000; }
+  #mode {
+    position: absolute; left: 12px; top: 12px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(20, 33, 61, .8); color: #fff; font-size: 11.5px; font-weight: 600;
+  }
+  video { display: none; }
+
+  .cursor {
+    position: fixed; z-index: 1500; width: 30px; height: 30px; margin: -15px 0 0 -15px;
+    border-radius: 50%; border: 3px solid var(--accent); background: rgba(228, 87, 46, .12);
+    pointer-events: none; display: none; transition: width .1s, height .1s, margin .1s, background .1s;
+  }
+  .cursor.pinch { width: 18px; height: 18px; margin: -9px 0 0 -9px; background: var(--accent); }
+  .cursor.zoom { border-color: var(--accent-2); }
+  .cursor.zoom.pinch { background: var(--accent-2); }
+
+  @media (max-width: 640px) {
+    #info { width: auto; right: 16px; }
+    #info ul { display: none; }
+    #cam { width: 150px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="info" class="panel">
+  <h1>Carte pilotée par la main</h1>
+  <p class="sub">L'IA (ml5.js · HandPose) suit vos mains à la webcam. Tout tourne dans votre navigateur, aucune image n'est envoyée.</p>
+  <ul>
+    <li><span class="ico">☝️</span><div><b>Viser</b>Montrez votre main : un curseur la suit.</div></li>
+    <li><span class="ico">🤏</span><div><b>Déplacer</b>Pincez pouce + index et bougez la main.</div></li>
+    <li><span class="ico">🤏🤏</span><div><b>Zoomer</b>Pincez des deux mains, puis écartez ou rapprochez-les.</div></li>
+  </ul>
+  <button id="start">Activer la caméra</button>
+  <div id="status"><i></i><span>La souris fonctionne aussi.</span></div>
+</div>
+
+<div id="cam" class="panel">
+  <canvas id="preview" width="320" height="240"></canvas>
+  <div id="mode">En attente</div>
+</div>
+
+<video id="video" playsinline muted></video>
+<div class="cursor" id="cur0"></div>
+<div class="cursor" id="cur1"></div>
+
+<script>
+// ---------- Carte ----------
+const map = L.map('map', { zoomSnap: 0, zoomControl: false }).setView([46.6, 2.5], 6);
+L.control.zoom({ position: 'bottomleft' }).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+}).addTo(map);
+
+// ---------- Éléments ----------
+const video = document.getElementById('video');
+const canvas = document.getElementById('preview');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('start');
+const statusEl = document.getElementById('status');
+const modeEl = document.getElementById('mode');
+const cursors = [document.getElementById('cur0'), document.getElementById('cur1')];
+
+function setStatus(text, cls) {
+  statusEl.className = cls || '';
+  statusEl.querySelector('span').textContent = text;
+}
+
+// ---------- Réglages des gestes ----------
+const PINCH_ON = 0.38;   // distance pouce-index / taille de la main pour déclencher
+const PINCH_OFF = 0.55;  // seuil de relâchement (hystérésis, évite le tremblement)
+const SMOOTH = 0.45;     // lissage du curseur (0 = figé, 1 = brut)
+const MARGIN = 0.15;     // bord de l'image caméra ignoré, pour atteindre les coins de l'écran
+
+const handState = {};    // par main ("Left"/"Right") : position lissée + pincement
+let gesture = { mode: 'idle' };
+let handPose = null;
+
+// ---------- Démarrage ----------
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  if (typeof ml5 === 'undefined') {
+    setStatus('ml5.js n\'a pas pu être chargé (connexion internet ?).', 'err');
+    startBtn.disabled = false;
+    return;
+  }
+  try {
+    setStatus('Demande d\'accès à la caméra…', 'busy');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' }, audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    // Indispensable : sans attributs width/height, ml5 lit une image vide et ne détecte aucune main
+    video.width = canvas.width = video.videoWidth || 640;
+    video.height = canvas.height = video.videoHeight || 480;
+    document.getElementById('cam').style.display = 'block';
+
+    setStatus('Chargement du modèle IA…', 'busy');
+    // ml5 ≥ 1.5 renvoie une promesse ; les versions précédentes renvoient l'objet + .ready
+    handPose = await ml5.handPose({ maxHands: 2 });
+    if (handPose.ready) await handPose.ready;
+    setStatus('IA prête — montrez votre main.', 'ok');
+    startBtn.textContent = 'Caméra active';
+    handPose.detectStart(video, onHands);
+  } catch (err) {
+    console.error(err);
+    const msg = err && err.name === 'NotAllowedError'
+      ? 'Accès caméra refusé. Autorisez-la puis réessayez.'
+      : 'Caméra indisponible : ' + (err && err.message ? err.message : err);
+    setStatus(msg, 'err');
+    startBtn.disabled = false;
+  }
+});
+
+// ---------- Boucle IA ----------
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+
+function onHands(results) {
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const hands = [];
+  const seen = {};
+
+  (results || []).slice(0, 2).forEach((h, i) => {
+    const k = h.keypoints;
+    if (!k || k.length < 21) return;
+    const id = (h.handedness || 'main') + (seen[h.handedness] ? i : '');
+    seen[h.handedness] = true;
+
+    const thumb = k[4], index = k[8];
+    const size = dist(k[0], k[9]) || 1;           // poignet -> base du majeur
+    const ratio = dist(thumb, index) / size;
+
+    // Point de visée : milieu pouce/index, en miroir, étendu à tout l'écran
+    const nx = 1 - ((thumb.x + index.x) / 2) / vw;
+    const ny = ((thumb.y + index.y) / 2) / vh;
+    const tx = clamp01((nx - MARGIN) / (1 - 2 * MARGIN)) * window.innerWidth;
+    const ty = clamp01((ny - MARGIN) / (1 - 2 * MARGIN)) * window.innerHeight;
+
+    let s = handState[id];
+    if (!s || performance.now() - s.t > 400) s = handState[id] = { x: tx, y: ty, pinch: false };
+    s.x += (tx - s.x) * SMOOTH;
+    s.y += (ty - s.y) * SMOOTH;
+    s.t = performance.now();
+    s.pinch = s.pinch ? ratio < PINCH_OFF : ratio < PINCH_ON;
+
+    hands.push({ id, x: s.x, y: s.y, pinch: s.pinch, keypoints: k });
+  });
+
+  applyGesture(hands);
+  drawCursors(hands);
+  drawPreview(hands);
+}
+
+function applyGesture(hands) {
+  const pinching = hands.filter(h => h.pinch);
+
+  if (pinching.length === 2) {
+    const d = Math.max(20, dist(pinching[0], pinching[1]));
+    if (gesture.mode !== 'zoom') {
+      gesture = { mode: 'zoom', startDist: d, startZoom: map.getZoom() };
+    } else {
+      const z = gesture.startZoom + Math.log2(d / gesture.startDist) * 1.5;
+      map.setZoom(Math.max(2, Math.min(19, z)), { animate: false });
+    }
+    modeEl.textContent = 'Zoom ×' + map.getZoom().toFixed(1);
+  } else if (pinching.length === 1) {
+    const p = pinching[0];
+    if (gesture.mode === 'pan' && gesture.id === p.id) {
+      map.panBy([gesture.x - p.x, gesture.y - p.y], { animate: false });
+    }
+    gesture = { mode: 'pan', id: p.id, x: p.x, y: p.y };
+    modeEl.textContent = 'Déplacement';
+  } else {
+    gesture = { mode: 'idle' };
+    modeEl.textContent = hands.length ? 'Main détectée' : 'En attente';
+  }
+}
+
+function drawCursors(hands) {
+  cursors.forEach((c, i) => {
+    const h = hands[i];
+    if (!h) { c.style.display = 'none'; return; }
+    c.style.display = 'block';
+    c.style.left = h.x + 'px';
+    c.style.top = h.y + 'px';
+    c.classList.toggle('pinch', h.pinch);
+    c.classList.toggle('zoom', gesture.mode === 'zoom');
+  });
+}
+
+function drawPreview(hands) {
+  const w = canvas.width, h = canvas.height;
+  ctx.save();
+  ctx.translate(w, 0); ctx.scale(-1, 1);            // effet miroir
+  ctx.drawImage(video, 0, 0, w, h);
+  hands.forEach(hand => {
+    ctx.fillStyle = hand.pinch ? '#e4572e' : '#ffffff';
+    hand.keypoints.forEach((p, i) => {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, (i === 4 || i === 8) ? 9 : 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  });
+  ctx.restore();
+}
+</script>
+</body>
+</html>
